@@ -1,20 +1,20 @@
-# Terminal Audio
+# Groovetty
 
 A music player for the terminal, made for Debian with GNOME. It has a music library,
 true-color cover art, detailed track info and a real-time spectrum analyzer.
 
-![Terminal Audio](screenshots/player.svg)
+![Groovetty](screenshots/player.svg)
 
 ### Compact mode
 
 ```bash
-terminal-audio --mini
+groovetty --mini
 ```
 
 There's no library in this mode, just the cover art, track details, the spectrum and the
 controls in a small window (about 90×18). It starts playing your folder as soon as it opens.
 
-![Terminal Audio Mini](screenshots/mini.svg)
+![Groovetty Mini](screenshots/mini.svg)
 
 ## Features
 
@@ -34,21 +34,21 @@ controls in a small window (about 90×18). It starts playing your folder as soon
 ## Install
 
 ```bash
-git clone https://github.com/dnlgalleguillos/terminal-audio.git
-cd terminal-audio
+git clone https://github.com/dnlgalleguillos/groovetty.git
+cd groovetty
 ./install.sh
 ```
 
-The installer creates a virtual environment and adds the `terminal-audio` command
-to `~/.local/bin`. It also adds two launchers to the GNOME menu: **Terminal Audio** and
-**Terminal Audio Mini**.
+The installer creates a virtual environment and adds the `groovetty` command
+to `~/.local/bin`. It also adds two launchers to the GNOME menu: **Groovetty** and
+**Groovetty Mini**.
 
 ## Usage
 
 ```bash
-terminal-audio                          # plays your Music folder
-terminal-audio ~/path/to/folder song.flac
-terminal-audio --mini                   # compact mode (or -m)
+groovetty                          # plays your Music folder
+groovetty ~/path/to/folder song.flac
+groovetty --mini                   # compact mode (or -m)
 ```
 
 ## Keys

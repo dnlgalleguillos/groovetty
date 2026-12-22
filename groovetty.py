@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-Terminal Audio — a music player for the terminal.
+Groovetty — a music player for the terminal.
 
 Uses mpv as the audio engine (controlled over IPC), mutagen to read
 metadata, Pillow to draw the cover art and numpy + ffmpeg for the
 real-time spectrum analyzer.
 
 Usage:
-    terminal-audio [--mini] [file_or_folder ...]
+    groovetty [--mini] [file_or_folder ...]
 
     --mini, -m   compact mode: no library, just the current track
 """
@@ -42,7 +42,7 @@ from textual.containers import Horizontal, Vertical
 from textual.widget import Widget
 from textual.widgets import DataTable, Footer, Input, Static
 
-APP_NAME = "TERMINAL AUDIO"
+APP_NAME = "GROOVETTY"
 VERSION = "1.0"
 
 AUDIO_EXT = {
@@ -119,7 +119,7 @@ class MPV:
 
     def __init__(self, on_event=None):
         self.on_event = on_event
-        self.sock_path = os.path.join(tempfile.gettempdir(), f"terminal-audio-{os.getpid()}.sock")
+        self.sock_path = os.path.join(tempfile.gettempdir(), f"groovetty-{os.getpid()}.sock")
         if os.path.exists(self.sock_path):
             os.unlink(self.sock_path)
         self.proc = subprocess.Popen(
@@ -127,7 +127,7 @@ class MPV:
                 "mpv", "--idle=yes", "--no-video", "--no-terminal", "--audio-display=no",
                 "--volume=70", "--gapless-audio=weak", "--keep-open=no",
                 f"--input-ipc-server={self.sock_path}",
-                *([f"--ao={os.environ['TERMINAL_AUDIO_AO']}"] if os.environ.get("TERMINAL_AUDIO_AO") else []),
+                *([f"--ao={os.environ['GROOVETTY_AO']}"] if os.environ.get("GROOVETTY_AO") else []),
             ],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
@@ -560,7 +560,7 @@ class Spectrum(Widget):
             self.samples, self.sr = data
 
     def tick(self) -> None:
-        app: TerminalAudio = self.app  # type: ignore[assignment]
+        app: Groovetty = self.app  # type: ignore[assignment]
         nb = max(4, (self.size.width + 1) // (self.bar_w + 1))
         if len(self.levels) != nb:
             self.levels = np.zeros(nb)
@@ -636,7 +636,7 @@ class Transport(Widget):
         return line
 
     def _render_compact(self) -> Text:
-        app: TerminalAudio = self.app  # type: ignore[assignment]
+        app: Groovetty = self.app  # type: ignore[assignment]
         w = self.size.width
         t = app.current_track()
         pos = app.current_position()
@@ -677,7 +677,7 @@ class Transport(Widget):
     def render(self) -> Text:
         if self.compact:
             return self._render_compact()
-        app: TerminalAudio = self.app  # type: ignore[assignment]
+        app: Groovetty = self.app  # type: ignore[assignment]
         w = self.size.width
         t = app.current_track()
         pos = app.current_position()
@@ -740,7 +740,7 @@ class Transport(Widget):
         return line1 + Text("\n\n") + line2
 
     def on_click(self, event) -> None:
-        app: TerminalAudio = self.app  # type: ignore[assignment]
+        app: Groovetty = self.app  # type: ignore[assignment]
         on_bar = event.y == 0 if self.compact else event.y >= 1
         if on_bar and app.current_track() and app.duration:
             frac = (event.x - self.bar_x0) / max(1, self.bar_w)
@@ -756,8 +756,8 @@ PLAYBACK_ACTIONS = {
 }
 
 
-class TerminalAudio(App):
-    TITLE = "Terminal Audio"
+class Groovetty(App):
+    TITLE = "Groovetty"
     CSS = f"""
     Screen {{ background: {BG}; color: {TEXT}; }}
     TopBar {{ height: 1; background: #11151d; }}
@@ -1181,7 +1181,7 @@ MINI_LABELS = {"toggle_pause": "Pause", "next": "Next", "prev": "Prev", "volume(
 MINI_KEYS = {"volume(5)": "+/-"}
 
 
-class MiniPlayer(TerminalAudio):
+class MiniPlayer(Groovetty):
     """Compact mode: no library, just the current track and the controls."""
 
     CSS = f"""
@@ -1207,7 +1207,7 @@ class MiniPlayer(TerminalAudio):
         Binding(b.key, b.action, MINI_LABELS.get(b.action, b.description),
                 show=b.show and b.action in MINI_LABELS,
                 key_display=MINI_KEYS.get(b.action, b.key_display), priority=b.priority)
-        for b in TerminalAudio.BINDINGS
+        for b in Groovetty.BINDINGS
     ]
 
     def compose(self) -> ComposeResult:
@@ -1291,7 +1291,7 @@ def main() -> None:
     if missing:
         sys.exit("Not found: " + ", ".join(map(str, missing)))
     mini = any(a in ("-m", "--mini") for a in sys.argv[1:])
-    (MiniPlayer if mini else TerminalAudio)(sources).run()
+    (MiniPlayer if mini else Groovetty)(sources).run()
 
 
 if __name__ == "__main__":
