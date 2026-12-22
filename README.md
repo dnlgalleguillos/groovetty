@@ -85,3 +85,7 @@ With this package you can control playback from the GNOME top bar and with your 
 - **[mutagen](https://mutagen.readthedocs.io)** reads the tags.
 - **[Pillow](https://python-pillow.org)** turns the cover art into half-block characters.
 - **numpy** and **ffmpeg** produce the spectrum: ffmpeg decodes the audio and numpy runs an FFT on it.
+
+## License
+
+[MIT](LICENSE)
