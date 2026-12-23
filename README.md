@@ -16,6 +16,40 @@ controls in a small window (about 90×18). It starts playing your folder as soon
 
 ![Groovetty Mini](screenshots/mini.svg)
 
+## Add music and play links
+
+Press `a`, or click **＋ Add** in compact mode, and enter one of these:
+
+- a file or a folder from your computer (**Browse…** opens the GNOME file picker)
+- a **YouTube** link: a video, a playlist or a whole channel
+- a **Bandcamp** link: a track, an album or an artist page
+
+You can also pass links on the command line:
+
+```bash
+groovetty --mini https://www.youtube.com/watch?v=…
+groovetty --mini https://artist.bandcamp.com/album/…
+```
+
+Links are opened with [yt-dlp](https://github.com/yt-dlp/yt-dlp), which the installer adds.
+Groovetty shows the title, the artist, the thumbnail as cover art, the audio format and the
+spectrum, as it does for local files. It reads up to 100 tracks from a playlist or channel.
+
+![Playing a YouTube link](screenshots/mini-youtube.svg)
+
+## Cover art when a track has none
+
+```bash
+groovetty --cover equalizer   # default
+groovetty --cover note
+groovetty --cover cassette
+groovetty --cover vinyl
+```
+
+| Equalizer (default) | Note | Cassette |
+|---|---|---|
+| ![Equalizer](screenshots/cover-equalizer.svg) | ![Note](screenshots/cover-note.svg) | ![Cassette](screenshots/cover-cassette.svg) |
+
 ## Features
 
 - Library that loads in the background, with search by title, artist or album
@@ -29,7 +63,7 @@ controls in a small window (about 90×18). It starts playing your folder as soon
 ## Requirements
 
 - Debian (or any distro with `apt`) and Python 3.10+
-- `mpv` and `ffmpeg`. If they're missing, the installer installs them with `apt`
+- `mpv`, `ffmpeg` and Node.js. If they're missing, the installer installs them with `apt`
 
 ## Install
 
@@ -63,6 +97,7 @@ groovetty --mini                   # compact mode (or -m)
 | `m` | Mute |
 | `s` | Shuffle |
 | `r` | Repeat: off → all → one |
+| `a` | Add files, folders or links |
 | `/` | Search (`Esc` clears it) |
 | `q` | Quit |
 

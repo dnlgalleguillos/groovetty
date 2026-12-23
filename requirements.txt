@@ -2,3 +2,4 @@ textual>=8.0
 mutagen>=1.47
 pillow>=10
 numpy>=1.26
+yt-dlp[default,curl-cffi]>=2026.1

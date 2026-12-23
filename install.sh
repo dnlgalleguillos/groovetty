@@ -3,9 +3,10 @@
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-if ! command -v mpv >/dev/null || ! command -v ffmpeg >/dev/null; then
-  echo "→ Installing mpv and ffmpeg (requires sudo)…"
-  sudo apt install -y mpv ffmpeg python3-venv
+if ! command -v mpv >/dev/null || ! command -v ffmpeg >/dev/null || ! command -v node >/dev/null; then
+  echo "→ Installing mpv, ffmpeg and Node.js (requires sudo)…"
+  echo "  (Node.js lets yt-dlp read YouTube links)"
+  sudo apt install -y mpv ffmpeg nodejs python3-venv zenity
 fi
 
 echo "→ Creating virtual environment…"

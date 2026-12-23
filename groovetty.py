@@ -13,6 +13,7 @@ Usage:
 """
 from __future__ import annotations
 
+import argparse
 import base64
 import itertools
 import json
@@ -25,8 +26,10 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from io import BytesIO
 from datetime import datetime
 from pathlib import Path
 
@@ -39,8 +42,9 @@ from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.screen import ModalScreen
 from textual.widget import Widget
-from textual.widgets import DataTable, Footer, Input, Static
+from textual.widgets import Button, DataTable, Footer, Input, Static
 
 APP_NAME = "GROOVETTY"
 VERSION = "1.0"
@@ -125,7 +129,7 @@ class MPV:
         self.proc = subprocess.Popen(
             [
                 "mpv", "--idle=yes", "--no-video", "--no-terminal", "--audio-display=no",
-                "--volume=70", "--gapless-audio=weak", "--keep-open=no",
+                "--volume=70", "--gapless-audio=weak", "--keep-open=no", "--ytdl=no",
                 f"--input-ipc-server={self.sock_path}",
                 *([f"--ao={os.environ['GROOVETTY_AO']}"] if os.environ.get("GROOVETTY_AO") else []),
             ],
@@ -234,7 +238,7 @@ CODEC_NAMES = {
 
 @dataclass
 class Track:
-    path: Path
+    path: Path | None
     title: str
     artist: str
     album: str
@@ -249,10 +253,21 @@ class Track:
     codec: str
     bitrate_mode: str
     size: int
+    url: str | None = None      # web page of an online track (YouTube, Bandcamp…)
+    source: str = ""            # "YouTube", "Bandcamp"…
+    thumb: str | None = None    # cover image URL
 
     @property
     def search_blob(self) -> str:
-        return f"{self.title} {self.artist} {self.album} {self.path.name}".lower()
+        name = self.path.name if self.path else self.source
+        return f"{self.title} {self.artist} {self.album} {name}".lower()
+
+    def update_from(self, other: "Track") -> None:
+        """Fills in fields with the richer data of another Track."""
+        for f in fields(self):
+            v = getattr(other, f.name)
+            if v not in (None, "", 0, 0.0):
+                setattr(self, f.name, v)
 
 
 def _first(tags, *keys) -> str:
@@ -388,12 +403,259 @@ def placeholder_cover(size: int = 128) -> Image.Image:
     return img
 
 
+def _gradient(n: int, a: tuple, b: tuple, diagonal: bool = True) -> Image.Image:
+    img = Image.new("RGB", (n, n))
+    px = img.load()
+    for y in range(n):
+        for x in range(n):
+            t = (x + y) / max(1, 2 * n - 2) if diagonal else y / max(1, n - 1)
+            px[x, y] = tuple(round(a[k] + (b[k] - a[k]) * t) for k in range(3))
+    return img
+
+
+def cover_equalizer(n: int) -> Image.Image:
+    """Pixel-perfect equalizer bars in the spectrum colors."""
+    img = _gradient(n, (20, 25, 38), (34, 24, 56))
+    px = img.load()
+    nb = 5 if n <= 20 else 8
+    bw = max(1, (n - 2 - (nb - 1)) // nb)
+    total = nb * bw + (nb - 1)
+    x0 = (n - total) // 2
+    pattern = [0.45, 0.85, 0.6, 1.0, 0.7, 0.5, 0.9, 0.4]
+    maxh = n - 4
+    base = n - 3
+    for k in range(nb):
+        h = max(2, round(pattern[k % len(pattern)] * maxh))
+        for dy in range(h):
+            col = lerp_color(SPECTRUM_STOPS, dy / max(1, maxh - 1))
+            rgb = tuple(int(col[i:i + 2], 16) for i in (1, 3, 5))
+            for dx in range(bw):
+                px[x0 + k * (bw + 1) + dx, base - dy] = rgb
+    for x in range(1, n - 1):  # floor line
+        px[x, n - 2] = (42, 51, 68)
+    return img
+
+
+def cover_note(n: int) -> Image.Image:
+    """Beamed music notes over a purple-to-cyan gradient."""
+    S = n * 8
+    img = _gradient(S, (187, 154, 247), (42, 195, 222)).resize((S, S))
+    d = ImageDraw.Draw(img)
+    ink = (11, 14, 20)
+
+    def head(cx, cy):
+        rx, ry = S * 0.13, S * 0.095
+        d.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], fill=ink)
+
+    h1, h2 = (S * 0.33, S * 0.74), (S * 0.71, S * 0.66)
+    sw = S * 0.055
+    s1x, s2x = h1[0] + S * 0.13 - sw, h2[0] + S * 0.13 - sw
+    top1, top2 = S * 0.24, S * 0.16
+    head(*h1)
+    head(*h2)
+    d.rectangle([s1x, top1, s1x + sw, h1[1]], fill=ink)
+    d.rectangle([s2x, top2, s2x + sw, h2[1]], fill=ink)
+    bh = S * 0.11
+    d.polygon([(s1x, top1), (s2x + sw, top2), (s2x + sw, top2 + bh), (s1x, top1 + bh)], fill=ink)
+    return img.resize((n, n), Image.LANCZOS)
+
+
+def cover_cassette(n: int) -> Image.Image:
+    """A cassette tape in the app's palette."""
+    S = n * 8
+    img = Image.new("RGB", (S, S), (17, 21, 29))
+    d = ImageDraw.Draw(img)
+
+    def box(x0, y0, x1, y1, **kw):
+        return [S * x0, S * y0, S * x1, S * y1]
+
+    d.rounded_rectangle(box(0.05, 0.18, 0.95, 0.84), radius=S * 0.06, fill=(122, 162, 247))
+    d.polygon([(S * 0.24, S * 0.84), (S * 0.30, S * 0.72), (S * 0.70, S * 0.72), (S * 0.76, S * 0.84)],
+              fill=(86, 118, 196))
+    d.rectangle(box(0.13, 0.26, 0.87, 0.52), fill=(230, 234, 242))
+    d.rectangle(box(0.13, 0.26, 0.87, 0.32), fill=(247, 118, 142))
+    d.rounded_rectangle(box(0.25, 0.56, 0.75, 0.70), radius=S * 0.05, fill=(11, 14, 20))
+    for cx in (0.36, 0.64):
+        r = 0.055
+        d.ellipse(box(cx - r, 0.63 - r, cx + r, 0.63 + r), fill=(200, 208, 224))
+        r2 = 0.02
+        d.ellipse(box(cx - r2, 0.63 - r2, cx + r2, 0.63 + r2), fill=(11, 14, 20))
+    return img.resize((n, n), Image.LANCZOS)
+
+
+COVER_STYLES = {
+    "equalizer": cover_equalizer,
+    "note": cover_note,
+    "cassette": cover_cassette,
+    "vinyl": lambda n: placeholder_cover(),
+}
+
+
+def fetch_image(url: str, timeout: float = 10) -> Image.Image | None:
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = r.read(8 * 1024 * 1024)
+        return Image.open(BytesIO(data)).convert("RGB")
+    except Exception:
+        return None
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Online links (YouTube, Bandcamp and anything else yt-dlp supports)
+# ──────────────────────────────────────────────────────────────────────────────
+def is_link(text: str) -> bool:
+    return text.strip().lower().startswith(("http://", "https://"))
+
+
+def ytdlp_cmd() -> list[str] | None:
+    local = Path(sys.executable).with_name("yt-dlp")
+    if local.exists():
+        return [str(local)]
+    found = shutil.which("yt-dlp")
+    return [found] if found else None
+
+
+def ytdlp_json(url: str, flat: bool = False, limit: int = 100, timeout: float = 120) -> dict | None:
+    """Runs yt-dlp -J. flat=True lists playlists/channels without opening every entry."""
+    base = ytdlp_cmd()
+    if not base:
+        return None
+    args = base + ["-J", "--no-warnings"]
+    if shutil.which("node") and not shutil.which("deno"):
+        args += ["--js-runtimes", "node"]
+    if flat:
+        args += ["--flat-playlist", "--playlist-end", str(limit)]
+    else:
+        args += ["--no-playlist", "-f", "bestaudio/best"]
+    # Bandcamp needs browser impersonation; for other sites try it only as a fallback.
+    attempts = ([["--impersonate", "firefox"], []] if site_of(url) == "Bandcamp"
+                else [[], ["--impersonate", "firefox"]])
+    for extra in attempts:
+        try:
+            out = subprocess.run(args + extra + [url], capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if out.returncode == 0 and out.stdout.strip():
+            try:
+                return json.loads(out.stdout)
+            except ValueError:
+                pass
+    return None
+
+
+def site_of(url: str) -> str:
+    from urllib.parse import urlparse
+    host = (urlparse(url).hostname or "").lower()
+    if host == "bandcamp.com" or host.endswith(".bandcamp.com"):
+        return "Bandcamp"
+    if host.endswith(("youtube.com", "youtu.be")):
+        return "YouTube"
+    return ""
+
+
+def _source_name(info: dict, url: str) -> str:
+    key = (info.get("extractor_key") or info.get("ie_key") or "").lower()
+    if "bandcamp" in key:
+        return "Bandcamp"
+    if "youtube" in key:
+        return "YouTube"
+    return site_of(url) or info.get("extractor_key") or "Web"
+
+
+ACODECS = {"opus": "Opus", "vorbis": "Vorbis", "mp3": "MP3", "flac": "FLAC", "aac": "AAC", "mp4a": "AAC"}
+
+
+def track_from_info(e: dict, parent: dict | None = None) -> Track:
+    parent = parent or {}
+    page = e.get("webpage_url") or e.get("original_url") or e.get("url") or ""
+    source = _source_name(e, page)
+    title = e.get("track") or e.get("title") or page
+    artist = (e.get("artist") or e.get("creator") or e.get("uploader") or e.get("channel")
+              or parent.get("artist") or parent.get("uploader") or parent.get("channel") or "")
+    album = e.get("album") or ""
+    if not album and source == "Bandcamp" and parent.get("_type") == "playlist":
+        album = parent.get("title") or ""
+    year = str(e.get("release_year") or (e.get("upload_date") or "")[:4] or "")
+    thumb = e.get("thumbnail")
+    if not thumb and e.get("thumbnails"):
+        thumb = (e["thumbnails"][-1] or {}).get("url")
+    acodec = (e.get("acodec") or "").lower()
+    codec = next((v for k, v in ACODECS.items() if acodec.startswith(k)), acodec.upper() if acodec not in ("", "none") else "Stream")
+    return Track(
+        path=None, title=str(title), artist=str(artist), album=str(album), year=year,
+        genre=str(e.get("genre") or ""), track_no=str(e.get("track_number") or ""),
+        duration=float(e.get("duration") or 0), bitrate=int((e.get("abr") or 0) * 1000),
+        sample_rate=int(e.get("asr") or 0), channels=int(e.get("audio_channels") or 0),
+        bits=None, codec=codec, bitrate_mode="",
+        size=int(e.get("filesize") or e.get("filesize_approx") or 0),
+        url=page, source=source, thumb=thumb,
+    )
+
+
+def _is_collection(e: dict, url: str) -> bool:
+    if e.get("_type") == "playlist":
+        return True
+    key = (e.get("ie_key") or "").lower()
+    return ("bandcamp" in url and "/album/" in url) or "album" in key or "playlist" in key or "tab" in key
+
+
+def resolve_link(url: str, on_batch, limit: int = 100) -> int:
+    """Turns a link (track, album, playlist or channel) into Tracks, sent in batches."""
+    info = ytdlp_json(url, flat=True, limit=limit)
+    if not info:
+        raise RuntimeError("yt-dlp could not open this link")
+    count = 0
+
+    def emit(batch: list[Track]) -> None:
+        nonlocal count
+        if batch:
+            on_batch(batch)
+            count += len(batch)
+
+    def walk(node: dict, parent: dict | None, depth: int) -> None:
+        if node.get("_type") != "playlist":
+            emit([track_from_info(node, parent)])
+            return
+        batch: list[Track] = []
+        for e in node.get("entries") or []:
+            if count + len(batch) >= limit:
+                break
+            if not e:
+                continue
+            u = e.get("url") or e.get("webpage_url") or ""
+            if depth < 2 and _is_collection(e, u):
+                emit(batch)
+                batch = []
+                sub = ytdlp_json(u, flat=True, limit=limit - count)
+                if sub:
+                    walk(sub, node, depth + 1)
+                continue
+            if not e.get("title"):  # e.g. Bandcamp lists: open the entry for its details
+                full = ytdlp_json(u)
+                if not full:
+                    continue
+                emit(batch)
+                emit([track_from_info(full, node)])
+                batch = []
+                continue
+            batch.append(track_from_info(e, node))
+            if len(batch) >= 20:
+                emit(batch)
+                batch = []
+        emit(batch)
+
+    walk(info, None, 0)
+    return count
+
+
 def image_to_text(img: Image.Image, cols: int, rows: int) -> Text:
     """Converts an image to true-color ▀ blocks (2 pixels per cell)."""
     w, h = img.size
     s = min(w, h)
     img = img.crop(((w - s) // 2, (h - s) // 2, (w - s) // 2 + s, (h - s) // 2 + s))
-    img = img.resize((cols, rows * 2), Image.LANCZOS)
+    if img.size != (cols, rows * 2):
+        img = img.resize((cols, rows * 2), Image.LANCZOS)
     px = img.load()
     text = Text()
     for y in range(0, rows * 2, 2):
@@ -406,17 +668,23 @@ def image_to_text(img: Image.Image, cols: int, rows: int) -> Text:
     return text
 
 
-def decode_pcm(path: Path, duration: float) -> tuple[np.ndarray, int] | None:
-    """Decodes the audio to mono PCM for the spectrum analyzer."""
+def decode_pcm(src: Path | str, duration: float,
+               headers: dict | None = None) -> tuple[np.ndarray, int] | None:
+    """Decodes the audio (a file or a stream URL) to mono PCM for the spectrum analyzer."""
     if not shutil.which("ffmpeg"):
         return None
     sr = 22050 if duration < 20 * 60 else 11025
+    cmd = ["ffmpeg", "-v", "quiet", "-nostdin"]
+    if headers:
+        ua = headers.get("User-Agent")
+        if ua:
+            cmd += ["-user_agent", ua]
+        rest = "".join(f"{k}: {v}\r\n" for k, v in headers.items() if k.lower() != "user-agent")
+        if rest:
+            cmd += ["-headers", rest]
+    cmd += ["-i", str(src), "-vn", "-ac", "1", "-ar", str(sr), "-f", "s16le", "-"]
     try:
-        out = subprocess.run(
-            ["ffmpeg", "-v", "quiet", "-nostdin", "-i", str(path), "-vn", "-ac", "1",
-             "-ar", str(sr), "-f", "s16le", "-"],
-            capture_output=True, timeout=120,
-        )
+        out = subprocess.run(cmd, capture_output=True, timeout=120 if isinstance(src, Path) else 600)
     except (OSError, subprocess.SubprocessError):
         return None
     if not out.stdout:
@@ -452,7 +720,11 @@ class Cover(Static):
         self.COLS, self.ROWS = cols, rows
 
     def on_mount(self) -> None:
-        self.show_image(placeholder_cover())
+        self.show_placeholder()
+
+    def show_placeholder(self) -> None:
+        style = getattr(self.app, "cover_style", "equalizer")
+        self.show_image(COVER_STYLES.get(style, cover_equalizer)(self.COLS))
 
     def show_image(self, img: Image.Image) -> None:
         self.update(image_to_text(img, self.COLS, self.ROWS))
@@ -515,7 +787,10 @@ class TrackInfo(Static):
         if self.compact:
             grid.add_row("Format", fmt)
             grid.add_row("Audio", "  ·  ".join(quality))
-            grid.add_row("Genre", t.genre or "—")
+            if t.url:
+                grid.add_row("Source", Text(t.source, style=f"bold {CYAN}"))
+            else:
+                grid.add_row("Genre", t.genre or "—")
             from rich.console import Group
             self.update(Group(head, grid))
             return
@@ -525,12 +800,16 @@ class TrackInfo(Static):
         grid.add_row("Duration", fmt_time(t.duration or live.get("duration")))
         grid.add_row("Format", fmt)
         grid.add_row("Audio", "  ·  ".join(quality))
-        grid.add_row("Size", fmt_size(t.size))
-        try:
-            shown = "~/" + str(t.path.relative_to(Path.home()))
-        except ValueError:
-            shown = str(t.path)
-        grid.add_row("File", Text(shown, style=MUTED))
+        if t.url:
+            grid.add_row("Source", Text(t.source, style=f"bold {CYAN}"))
+            grid.add_row("Link", Text(t.url.split("://", 1)[-1], style=MUTED))
+        else:
+            grid.add_row("Size", fmt_size(t.size))
+            try:
+                shown = "~/" + str(t.path.relative_to(Path.home()))
+            except ValueError:
+                shown = str(t.path)
+            grid.add_row("File", Text(shown, style=MUTED))
 
         from rich.console import Group
         self.update(Group(head, grid))
@@ -643,7 +922,9 @@ class Transport(Widget):
         dur = app.duration or (t.duration if t else 0)
 
         left = Text()
-        if t is None:
+        if t is not None and app.loading:
+            left.append(" … ", style=f"bold {BG} on {CYAN}")
+        elif t is None:
             left.append(" ■ ", style=f"bold {BG} on {MUTED}")
         elif app.paused:
             left.append(" ❚❚ ", style=f"bold {BG} on {WARM}")
@@ -685,7 +966,9 @@ class Transport(Widget):
 
         # Line 1
         l1 = Text()
-        if t is None:
+        if t is not None and app.loading:
+            l1.append(" … LOADING ", style=f"bold {BG} on {CYAN}")
+        elif t is None:
             l1.append(" ■ STOPPED ", style=f"bold {BG} on {MUTED}")
         elif app.paused:
             l1.append(" ❚❚ PAUSED ", style=f"bold {BG} on {WARM}")
@@ -748,11 +1031,81 @@ class Transport(Widget):
                 app.mpv.command("seek", frac * 100, "absolute-percent")
 
 
+class AddDialog(ModalScreen):
+    """Asks for a file, a folder or a link (YouTube, Bandcamp…)."""
+
+    DEFAULT_CSS = f"""
+    AddDialog {{ align: center middle; background: {BG} 60%; }}
+    #dialog {{
+        width: 76; max-width: 95%; height: auto; padding: 1 2;
+        border: round {ACCENT}; background: {PANEL};
+    }}
+    #dialog-title {{ color: {TEXT}; text-style: bold; }}
+    #dialog-hint {{ color: {MUTED}; margin: 0 0 1 0; }}
+    #add-input {{ border: tall {BORDER}; background: #151b26; }}
+    #add-input:focus {{ border: tall {ACCENT}; }}
+    #dialog-buttons {{ height: 1; margin: 1 0 0 0; align-horizontal: right; }}
+    #dialog-buttons Button {{
+        height: 1; min-width: 10; border: none; margin: 0 0 0 2; padding: 0 2;
+        background: #1d2433; color: {TEXT};
+    }}
+    #dialog-buttons Button:focus {{ text-style: bold; background: #283457; }}
+    #dialog-buttons #ok {{ background: {ACCENT}; color: {BG}; text-style: bold; }}
+    """
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel", show=False)]
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="dialog"):
+            yield Static("＋ Add music", id="dialog-title")
+            yield Static("A file or folder, or a YouTube / Bandcamp link "
+                         "(track, album, playlist or channel).", id="dialog-hint")
+            yield Input(placeholder="~/Music/song.mp3   or   https://…", id="add-input")
+            with Horizontal(id="dialog-buttons"):
+                if shutil.which("zenity"):
+                    yield Button("Browse…", id="browse")
+                yield Button("Cancel", id="cancel")
+                yield Button("Add", id="ok")
+
+    def on_mount(self) -> None:
+        self.query_one("#add-input", Input).focus()
+
+    @on(Input.Submitted, "#add-input")
+    def _submitted(self, event: Input.Submitted) -> None:
+        self.dismiss(event.value.strip() or None)
+
+    @on(Button.Pressed, "#ok")
+    def _ok(self) -> None:
+        self.dismiss(self.query_one("#add-input", Input).value.strip() or None)
+
+    @on(Button.Pressed, "#cancel")
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#browse")
+    def _browse(self) -> None:
+        self._pick_files()
+
+    @work(thread=True, exclusive=True)
+    def _pick_files(self) -> None:
+        try:
+            out = subprocess.run(
+                ["zenity", "--file-selection", "--multiple", "--separator=\n",
+                 "--title=Add music to Groovetty"],
+                capture_output=True, text=True, timeout=600,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return
+        picked = out.stdout.strip()
+        if out.returncode == 0 and picked:
+            self.app.call_from_thread(self.dismiss, picked)
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Application
 # ──────────────────────────────────────────────────────────────────────────────
 PLAYBACK_ACTIONS = {
-    "toggle_pause", "next", "prev", "seek", "volume", "mute", "shuffle", "repeat",
+    "toggle_pause", "next", "prev", "seek", "volume", "mute", "shuffle", "repeat", "add",
 }
 
 
@@ -813,12 +1166,17 @@ class Groovetty(App):
         Binding("r", "repeat", "Repeat", priority=True),
         Binding("slash", "focus_filter", "Search", key_display="/"),
         Binding("escape", "clear_filter", "Clear", show=False),
+        Binding("a", "add", "Add", priority=True),
         Binding("q", "quit", "Quit", priority=True),
     ]
 
-    def __init__(self, sources: list[Path]):
+    def __init__(self, sources: list[Path], links: list[str] | None = None,
+                 cover_style: str = "equalizer"):
         super().__init__()
         self.sources = sources
+        self.links = list(links or [])
+        self.cover_style = cover_style
+        self.loading = False
         self.tracks: list[Track] = []
         self.shown: list[int] = []
         self.order: list[int] = []
@@ -863,6 +1221,8 @@ class Groovetty(App):
         self.mpv.observe("time-pos", "pause", "volume", "mute", "duration",
                          "audio-params", "audio-bitrate")
         self.scan_library()
+        for link in self.links:
+            self.add_link(link)
 
     def _setup_ui(self) -> None:
         self.query_one("#library").border_title = "Library"
@@ -943,7 +1303,7 @@ class Groovetty(App):
         h, m = divmod(int(total) // 60, 60)
         self._set_info(f"{len(self.tracks)} tracks  ·  {h} h {m:02d} min")
         self.query_one("#library").border_subtitle = ", ".join(str(s) for s in self.sources)[:60]
-        if not self.tracks:
+        if not self.tracks and not self.links:
             self.notify("No audio files found.", severity="warning")
 
     def _update_library_title(self) -> None:
@@ -1000,9 +1360,11 @@ class Groovetty(App):
         return self.tracks[self.current] if self.current is not None else None
 
     def is_playing(self) -> bool:
-        return self.current is not None and not self.paused
+        return self.current is not None and not self.paused and not self.loading
 
     def current_position(self) -> float:
+        if self.loading:
+            return 0.0
         if self.is_playing():
             return self.pos + (time.monotonic() - self.pos_stamp)
         return self.pos
@@ -1017,25 +1379,77 @@ class Groovetty(App):
         t = self.tracks[i]
         self.duration = t.duration
         self.live = {}
-        self.mpv.command("loadfile", str(t.path), "replace")
-        self.mpv.set("pause", False)
+        self._play_token += 1
+        token = self._play_token
+        if t.url:
+            self.loading = True
+            self.mpv.command("stop")
+            self.resolve_and_play(t, token)
+        else:
+            self.loading = False
+            self.mpv.command("loadfile", str(t.path), "replace")
+            self.mpv.set("pause", False)
+            self.load_extras(t, token)
         self._refresh_row(prev)
         self._refresh_row(i)
         self.query_one(TrackInfo).show(t, self.live)
         self.query_one(Spectrum).set_audio(None)
-        self._play_token += 1
-        self.load_extras(t, self._play_token)
+
+    @work(thread=True, exclusive=True, group="stream")
+    def resolve_and_play(self, t: Track, token: int) -> None:
+        info = ytdlp_json(t.url)
+        if not info or not info.get("url"):
+            self.call_from_thread(self._stream_failed, t, token)
+            return
+        self.call_from_thread(self._start_stream, t, info, token)
+
+    def _stream_failed(self, t: Track, token: int) -> None:
+        if token != self._play_token:
+            return
+        self.loading = False
+        self.notify(f"Could not play “{t.title}”.", severity="error", timeout=4)
+        self._advance(1, auto=True)
+
+    def _start_stream(self, t: Track, info: dict, token: int) -> None:
+        if token != self._play_token:
+            return
+        t.update_from(track_from_info(info))
+        headers = info.get("http_headers") or {}
+        if headers.get("User-Agent"):
+            self.mpv.set("user-agent", headers["User-Agent"])
+        if headers.get("Referer"):
+            self.mpv.set("referrer", headers["Referer"])
+        self.mpv.command("loadfile", info["url"], "replace")
+        self.mpv.set("pause", False)
+        self.loading = False
+        self.paused = False
+        self.duration = t.duration
+        self.pos, self.pos_stamp = 0.0, time.monotonic()
+        self.query_one(TrackInfo).show(t, self.live)
+        self._refresh_row(self.current)
+        live = bool(info.get("is_live"))
+        self.load_extras(t, token, stream=None if live else info["url"], headers=headers)
 
     @work(thread=True, exclusive=True, group="extras")
-    def load_extras(self, t: Track, token: int) -> None:
-        img = read_cover(t.path) or placeholder_cover()
-        self.call_from_thread(self._apply_cover, img, token)
-        pcm = decode_pcm(t.path, t.duration)
+    def load_extras(self, t: Track, token: int, stream: str | None = None,
+                    headers: dict | None = None) -> None:
+        if t.url:
+            img = fetch_image(t.thumb) if t.thumb else None
+            self.call_from_thread(self._apply_cover, img, token)
+            pcm = decode_pcm(stream, t.duration, headers) if stream and t.duration else None
+        else:
+            img = read_cover(t.path)
+            self.call_from_thread(self._apply_cover, img, token)
+            pcm = decode_pcm(t.path, t.duration)
         self.call_from_thread(self._apply_pcm, pcm, token)
 
-    def _apply_cover(self, img: Image.Image, token: int) -> None:
+    def _apply_cover(self, img: Image.Image | None, token: int) -> None:
         if token == self._play_token:
-            self.query_one(Cover).show_image(img)
+            cover = self.query_one(Cover)
+            if img is None:
+                cover.show_placeholder()
+            else:
+                cover.show_image(img)
 
     def _apply_pcm(self, pcm, token: int) -> None:
         if token == self._play_token:
@@ -1066,12 +1480,13 @@ class Groovetty(App):
     def _stop(self) -> None:
         prev = self.current
         self.current = None
+        self.loading = False
         self.paused = False
         self.pos = 0.0
         self.mpv.command("stop")
         self._refresh_row(prev)
         self.query_one(TrackInfo).show(None, {})
-        self.query_one(Cover).show_image(placeholder_cover())
+        self.query_one(Cover).show_placeholder()
         self.query_one(Spectrum).set_audio(None)
 
     # ── mpv events ───────────────────────────────────────────────────────────
@@ -1112,7 +1527,7 @@ class Groovetty(App):
     # ── actions ──────────────────────────────────────────────────────────────
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         if action in PLAYBACK_ACTIONS or action == "quit":
-            if isinstance(self.focused, Input):
+            if isinstance(self.focused, Input) or isinstance(self.screen, ModalScreen):
                 return False
         return True
 
@@ -1171,13 +1586,93 @@ class Groovetty(App):
             f.value = ""
         self.query_one(DataTable).focus()
 
+    # ── adding music ─────────────────────────────────────────────────────────
+    def action_add(self) -> None:
+        self.push_screen(AddDialog(), self._handle_add)
+
+    @on(Button.Pressed, "#add-btn")
+    def _add_button(self) -> None:
+        self.action_add()
+
+    def _handle_add(self, value: str | None) -> None:
+        if not value:
+            return
+        paths: list[Path] = []
+        for item in (line.strip() for line in value.splitlines()):
+            if not item:
+                continue
+            if is_link(item):
+                self.add_link(item)
+                continue
+            p = Path(item.strip("'\"")).expanduser()
+            if p.exists():
+                paths.append(p.resolve())
+            else:
+                self.notify(f"Not found: {item}", severity="error", timeout=4)
+        if paths:
+            self.add_paths(paths)
+
+    def _play_if_idle(self, first: int) -> None:
+        if self.current is None and first < len(self.tracks):
+            self.play(first)
+
+    def _added(self, n: int, what: str) -> None:
+        self._library_ready()
+        self.notify(f"Added {n} track{'s' if n != 1 else ''} from {what}." if n
+                    else f"Nothing playable found in {what}.",
+                    severity="information" if n else "warning", timeout=3)
+
+    @work(thread=True, group="add")
+    def add_paths(self, paths: list[Path]) -> None:
+        files: list[Path] = []
+        for src in paths:
+            if src.is_file():
+                files.append(src)
+            elif src.is_dir():
+                for root, dirs, names in os.walk(src):
+                    dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+                    files += [Path(root) / n for n in sorted(names) if Path(n).suffix.lower() in AUDIO_EXT]
+        have = {t.path for t in self.tracks if t.path}
+        files = [f for f in dict.fromkeys(files) if f not in have]
+        first = len(self.tracks)
+        tracks = [t for t in (read_track(f) for f in files) if t]
+        if tracks:
+            self.call_from_thread(self._add_tracks, tracks, f"Added {len(tracks)}")
+            self.call_from_thread(self._play_if_idle, first)
+        label = paths[0].name if len(paths) == 1 else f"{len(paths)} items"
+        self.call_from_thread(self._added, len(tracks), label)
+
+    @work(thread=True, group="add")
+    def add_link(self, url: str) -> None:
+        if not ytdlp_cmd():
+            self.call_from_thread(self.notify, "Links need yt-dlp:  pip install yt-dlp", severity="error")
+            return
+        self.call_from_thread(self.notify, "Opening link…", timeout=2)
+        first = len(self.tracks)
+        started = False
+
+        def on_batch(batch: list[Track]) -> None:
+            nonlocal started
+            self.call_from_thread(self._add_tracks, batch, "Loading link…")
+            if not started:
+                started = True
+                self.call_from_thread(self._play_if_idle, first)
+
+        try:
+            n = resolve_link(url, on_batch)
+        except Exception as exc:
+            self.call_from_thread(self.notify, f"Could not open the link: {exc}", severity="error", timeout=5)
+            return
+        site = site_of(url) or "the link"
+        self.call_from_thread(self._added, n, site)
+
     def on_unmount(self) -> None:
         if self.mpv:
             self.mpv.close()
 
 
 MINI_LABELS = {"toggle_pause": "Pause", "next": "Next", "prev": "Prev", "volume(5)": "Volume",
-               "shuffle": "Shuffle", "repeat": "Repeat", "quit": "Quit"}
+               "shuffle": "Shuffle", "add": "Add", "quit": "Quit"}
 MINI_KEYS = {"volume(5)": "+/-"}
 
 
@@ -1197,7 +1692,14 @@ class MiniPlayer(Groovetty):
     #cover {{ width: 16; height: 8; }}
     #info {{ width: 1fr; padding: 0 0 0 3; }}
     #spectrum {{ width: 24; height: 8; }}
-    #transport {{ height: 1; margin: 1 2; }}
+    #controls {{ height: 1; margin: 1 2; }}
+    #transport {{ height: 1; width: 1fr; }}
+    #add-btn {{
+        height: 1; min-width: 9; border: none; padding: 0 1; margin: 0 0 0 2;
+        background: #1d2433; color: {ACCENT}; text-style: bold;
+    }}
+    #add-btn:hover {{ background: #283457; }}
+    #add-btn:focus {{ background: #283457; text-style: bold; }}
     Footer {{ background: #11151d; }}
     Footer FooterKey .footer-key--key {{ background: #1d2433; color: {ACCENT}; }}
     Footer FooterKey .footer-key--description {{ color: {MUTED}; }}
@@ -1215,7 +1717,9 @@ class MiniPlayer(Groovetty):
             yield Cover(16, 8, id="cover")
             yield TrackInfo(compact=True, id="info")
             yield Spectrum(bar_w=1, id="spectrum")
-        yield Transport(compact=True, id="transport")
+        with Horizontal(id="controls"):
+            yield Transport(compact=True, id="transport")
+            yield Button("＋ Add", id="add-btn")
         yield Footer()
 
     def _setup_ui(self) -> None:
@@ -1249,7 +1753,7 @@ class MiniPlayer(Groovetty):
 
     def _library_ready(self) -> None:
         self._set_info(self._track_counter())
-        if not self.tracks:
+        if not self.tracks and not self.links:
             self.notify("No audio files found.", severity="warning")
 
     def play(self, i: int) -> None:
@@ -1280,18 +1784,25 @@ class MiniPlayer(Groovetty):
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="groovetty", description="Groovetty — a music player for the terminal.")
+    parser.add_argument("items", nargs="*",
+                        help="audio files, folders or YouTube/Bandcamp links (default: your Music folder)")
+    parser.add_argument("-m", "--mini", action="store_true", help="compact mode: no library")
+    parser.add_argument("--cover", choices=list(COVER_STYLES), default="equalizer",
+                        help="artwork shown when a track has no cover (default: equalizer)")
+    args = parser.parse_args()
     if not shutil.which("mpv"):
         sys.exit("mpv is required:  sudo apt install mpv")
-    args = [a for a in sys.argv[1:] if not a.startswith("-")]
-    if any(a in ("-h", "--help") for a in sys.argv[1:]):
-        print(__doc__)
-        return
-    sources = [Path(a).expanduser().resolve() for a in args] or [default_music_dir()]
+    links = [a for a in args.items if is_link(a)]
+    sources = [Path(a).expanduser().resolve() for a in args.items if not is_link(a)]
+    if not args.items:
+        sources = [default_music_dir()]
     missing = [s for s in sources if not s.exists()]
     if missing:
         sys.exit("Not found: " + ", ".join(map(str, missing)))
-    mini = any(a in ("-m", "--mini") for a in sys.argv[1:])
-    (MiniPlayer if mini else Groovetty)(sources).run()
+    app_cls = MiniPlayer if args.mini else Groovetty
+    app_cls(sources, links, args.cover).run()
 
 
 if __name__ == "__main__":
