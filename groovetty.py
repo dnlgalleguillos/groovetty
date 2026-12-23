@@ -461,26 +461,56 @@ def cover_note(n: int) -> Image.Image:
 
 
 def cover_cassette(n: int) -> Image.Image:
-    """A cassette tape in the app's palette."""
-    S = n * 8
-    img = Image.new("RGB", (S, S), (17, 21, 29))
-    d = ImageDraw.Draw(img)
+    """A cassette tape drawn as crisp pixel art on a 16-unit grid (no blur)."""
+    k = max(1, n // 16)              # pixels per grid unit: 1 in Mini, 2 in the full player
+    off = (n - 16 * k) // 2
+    img = Image.new("RGB", (n, n), (17, 21, 29))
+    px = img.load()
 
-    def box(x0, y0, x1, y1, **kw):
-        return [S * x0, S * y0, S * x1, S * y1]
+    def g(x0, y0, x1, y1, col):      # fill grid cells x0..x1, y0..y1 (inclusive)
+        for y in range(y0 * k, (y1 + 1) * k):
+            for x in range(x0 * k, (x1 + 1) * k):
+                px[off + x, off + y] = col
 
-    d.rounded_rectangle(box(0.05, 0.18, 0.95, 0.84), radius=S * 0.06, fill=(122, 162, 247))
-    d.polygon([(S * 0.24, S * 0.84), (S * 0.30, S * 0.72), (S * 0.70, S * 0.72), (S * 0.76, S * 0.84)],
-              fill=(86, 118, 196))
-    d.rectangle(box(0.13, 0.26, 0.87, 0.52), fill=(230, 234, 242))
-    d.rectangle(box(0.13, 0.26, 0.87, 0.32), fill=(247, 118, 142))
-    d.rounded_rectangle(box(0.25, 0.56, 0.75, 0.70), radius=S * 0.05, fill=(11, 14, 20))
-    for cx in (0.36, 0.64):
-        r = 0.055
-        d.ellipse(box(cx - r, 0.63 - r, cx + r, 0.63 + r), fill=(200, 208, 224))
-        r2 = 0.02
-        d.ellipse(box(cx - r2, 0.63 - r2, cx + r2, 0.63 + r2), fill=(11, 14, 20))
-    return img.resize((n, n), Image.LANCZOS)
+    def dot(x, y, col):              # one real pixel (for the extra detail at k >= 2)
+        px[off + x, off + y] = col
+
+    body, light, shade = (122, 162, 247), (164, 192, 250), (92, 126, 206)
+    label, stripe, ink = (230, 234, 242), (247, 118, 142), (128, 138, 160)
+    window, reel = (11, 14, 20), (200, 208, 224)
+
+    # shell with rounded corners, a light top edge and a darker bottom edge
+    g(2, 2, 13, 2, light)
+    g(1, 3, 14, 12, body)
+    g(1, 3, 14, 3, light)
+    g(2, 13, 13, 13, shade)
+    # label: red stripe, a "handwritten" line and a dark window around the reels
+    g(2, 4, 13, 11, label)
+    g(2, 4, 13, 4, stripe)
+    g(3, 5, 10, 5, ink)
+    g(4, 7, 11, 10, window)
+    g(5, 8, 6, 9, reel)
+    g(9, 8, 10, 9, reel)
+    # bottom guide (trapezoid) with its two holes
+    g(4, 12, 11, 12, shade)
+    g(5, 12, 5, 12, window)
+    g(10, 12, 10, 12, window)
+
+    if k >= 2:  # finer detail when there is room
+        for cx in (5, 9):            # round the reels and open their hubs
+            x0, y0, w = cx * k, 8 * k, 2 * k
+            for dx, dy in ((0, 0), (w - 1, 0), (0, w - 1), (w - 1, w - 1)):
+                dot(x0 + dx, y0 + dy, window)
+            for dx, dy in ((1, 1), (2, 1), (1, 2), (2, 2)):
+                dot(x0 + dx, y0 + dy, (70, 80, 100))
+        for x in range(4 * k + 1, 12 * k - 1):  # tape running across the window
+            dot(x, 10 * k + 1, (96, 70, 62))
+        for x in range(3 * k, 8 * k):  # a second, shorter label line
+            dot(x, 6 * k, ink)
+        for x in (2 * k, 14 * k - 1):  # screws
+            dot(x, 12 * k, shade)
+            dot(x, 12 * k + 1, (60, 82, 140))
+    return img
 
 
 COVER_STYLES = {
