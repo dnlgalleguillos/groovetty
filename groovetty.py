@@ -859,21 +859,70 @@ class TopBar(Static):
         return left + Text(" " * pad) + right
 
 
-class Cover(Static):
+# Set by main() when the terminal can show real images (Kitty graphics protocol or Sixel).
+GRAPHICS_WIDGET = None
+
+
+def detect_graphics(force: bool = False):
+    """Returns textual-image's widget class when the terminal shows real pixels, else None.
+
+    It has to query the terminal before Textual starts. Only terminals known for it
+    (Kitty, WezTerm, foot, Konsole) are asked, unless forced, so other terminals start fast.
+    """
+    term = os.environ.get("TERM", "")
+    known = (os.environ.get("KITTY_WINDOW_ID") or term == "xterm-kitty" or term == "foot"
+             or os.environ.get("TERM_PROGRAM") == "WezTerm" or os.environ.get("KONSOLE_VERSION"))
+    if not (known or force) or not sys.stdout.isatty():
+        return None
+    try:
+        from textual_image.renderable import Image as best
+        from textual_image.renderable.sixel import Image as sixel
+        from textual_image.renderable.tgp import Image as tgp
+        from textual_image.widget import Image as widget
+    except Exception:
+        return None
+    return widget if best in (tgp, sixel) else None
+
+
+class Cover(Widget):
+    DEFAULT_CSS = """
+    Cover > #cover-blocks { width: 100%; height: 100%; }
+    Cover > #cover-photo { width: 100%; height: 100%; display: none; }
+    """
+
     def __init__(self, cols: int = 32, rows: int = 16, **kw):
         super().__init__(**kw)
         self.COLS, self.ROWS = cols, rows
 
+    def compose(self) -> ComposeResult:
+        yield Static(id="cover-blocks")
+        if GRAPHICS_WIDGET is not None:
+            yield GRAPHICS_WIDGET(id="cover-photo")
+
     def on_mount(self) -> None:
         self.show_placeholder()
+
+    def _show(self, photo: bool) -> None:
+        if GRAPHICS_WIDGET is not None:
+            self.query_one("#cover-photo").display = photo
+        self.query_one("#cover-blocks", Static).display = not photo
 
     def show_placeholder(self) -> None:
         style = getattr(self.app, "cover_style", "equalizer")
         art = COVER_STYLES.get(style, cover_equalizer)(self.COLS)
-        self.update(image_to_text(art, self.COLS, self.ROWS))  # pixel art: exact half blocks
+        self.query_one("#cover-blocks", Static).update(image_to_text(art, self.COLS, self.ROWS))
+        self._show(False)  # pixel art: exact half blocks
 
     def show_image(self, img: Image.Image) -> None:
-        self.update(photo_to_text(img, self.COLS, self.ROWS))  # photos and covers: quadrants
+        if GRAPHICS_WIDGET is not None:  # the real photo, at the terminal's full resolution
+            w, h = img.size
+            s = min(w, h)
+            square = img.crop(((w - s) // 2, (h - s) // 2, (w - s) // 2 + s, (h - s) // 2 + s))
+            self.query_one("#cover-photo").image = square.resize((min(s, 600),) * 2, Image.LANCZOS)
+            self._show(True)
+        else:  # photos and covers drawn with quadrant blocks
+            self.query_one("#cover-blocks", Static).update(photo_to_text(img, self.COLS, self.ROWS))
+            self._show(False)
 
 
 class TrackInfo(Static):
@@ -1179,6 +1228,67 @@ class Transport(Widget):
                 app.mpv.command("seek", frac * 100, "absolute-percent")
 
 
+class ConfirmDialog(ModalScreen):
+    """A yes/no question. Cancel has the focus, so Enter never clears by accident."""
+
+    DEFAULT_CSS = f"""
+    ConfirmDialog {{ align: center middle; background: {BG} 60%; }}
+    #confirm {{
+        width: 56; height: auto; padding: 1 2;
+        border: round {WARM}; background: {PANEL};
+    }}
+    #confirm-title {{ color: {TEXT}; text-style: bold; }}
+    #confirm-text {{ color: {MUTED}; margin: 1 0; }}
+    #confirm-buttons {{ height: 1; align-horizontal: right; }}
+    #confirm-buttons Button {{
+        height: 1; min-width: 10; border: none; margin: 0 0 0 2; padding: 0 2;
+        background: #1d2433; color: {TEXT};
+    }}
+    #confirm-buttons Button:focus {{ text-style: bold reverse; }}
+    #confirm-buttons #yes {{ background: {RED}; color: {BG}; text-style: bold; }}
+    """
+
+    BINDINGS = [Binding("escape", "no", "Cancel", show=False),
+                Binding("n", "no", "No", show=False), Binding("y", "yes", "Yes", show=False)]
+
+    def __init__(self, title: str, text: str, yes: str = "Yes"):
+        super().__init__()
+        self._title, self._text, self._yes = title, text, yes
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="confirm"):
+            yield Static(self._title, id="confirm-title")
+            yield Static(self._text, id="confirm-text")
+            with Horizontal(id="confirm-buttons"):
+                yield Button("Cancel", id="no")
+                yield Button(self._yes, id="yes")
+
+    def on_mount(self) -> None:
+        self.query_one("#no", Button).focus()
+
+    @on(Button.Pressed, "#yes")
+    def action_yes(self) -> None:
+        self.dismiss(True)
+
+    @on(Button.Pressed, "#no")
+    def action_no(self) -> None:
+        self.dismiss(False)
+
+
+def read_clipboard() -> str:
+    """Text from the desktop clipboard, through whichever tool is installed."""
+    for cmd in (["wl-paste", "--no-newline"], ["xclip", "-o", "-selection", "clipboard"],
+                ["xsel", "--clipboard", "--output"]):
+        if shutil.which(cmd[0]):
+            try:
+                out = subprocess.run(cmd, capture_output=True, text=True, timeout=2)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if out.returncode == 0 and out.stdout.strip():
+                return out.stdout.strip()
+    return ""
+
+
 class AddDialog(ModalScreen):
     """Asks for a file, a folder or a link (YouTube, Bandcamp…)."""
 
@@ -1201,13 +1311,17 @@ class AddDialog(ModalScreen):
     #dialog-buttons #ok {{ background: {ACCENT}; color: {BG}; text-style: bold; }}
     """
 
-    BINDINGS = [Binding("escape", "cancel", "Cancel", show=False)]
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel", show=False),
+        Binding("ctrl+v", "paste_clipboard", "Paste", show=False, priority=True),
+    ]
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
             yield Static("＋ Add music", id="dialog-title")
             yield Static("A file or folder, or a YouTube / Bandcamp link "
-                         "(track, album, playlist or channel).", id="dialog-hint")
+                         "(track, album, playlist or channel).\n"
+                         f"[{ACCENT}]Ctrl+Shift+V[/] pastes a link.", id="dialog-hint")
             yield Input(placeholder="~/Music/song.mp3   or   https://…", id="add-input")
             with Horizontal(id="dialog-buttons"):
                 if shutil.which("zenity"):
@@ -1217,6 +1331,15 @@ class AddDialog(ModalScreen):
 
     def on_mount(self) -> None:
         self.query_one("#add-input", Input).focus()
+
+    def action_paste_clipboard(self) -> None:
+        text = read_clipboard()
+        if text:
+            box = self.query_one("#add-input", Input)
+            box.insert_text_at_cursor(text.splitlines()[0])
+            box.focus()
+        else:
+            self.notify("Paste with Ctrl+Shift+V (the terminal's paste).", timeout=3)
 
     @on(Input.Submitted, "#add-input")
     def _submitted(self, event: Input.Submitted) -> None:
@@ -1274,10 +1397,16 @@ class Groovetty(App):
     }}
     .panel:focus-within {{ border: round {ACCENT}; }}
     #library {{ height: 1fr; }}
+    #library-bar {{ height: 1; margin: 0 0 1 0; }}
     #filter {{
-        height: 1; border: none; padding: 0 1; margin: 0 0 1 0;
+        width: 1fr; height: 1; border: none; padding: 0 1;
         background: #151b26; color: {TEXT};
     }}
+    #clear-btn {{
+        height: 1; min-width: 9; border: none; padding: 0 1; margin: 0 0 0 1;
+        background: #1d2433; color: {WARM}; text-style: bold;
+    }}
+    #clear-btn:hover, #clear-btn:focus {{ background: #33283a; }}
     #filter:focus {{ background: #1a2231; }}
     #playlist {{ height: 1fr; background: {PANEL}; scrollbar-size-vertical: 1; }}
     #playlist > .datatable--header {{ background: {PANEL}; color: {MUTED}; text-style: bold; }}
@@ -1313,6 +1442,9 @@ class Groovetty(App):
         Binding("s", "shuffle", "Shuffle", priority=True),
         Binding("r", "repeat", "Repeat", priority=True),
         Binding("slash", "focus_filter", "Search", key_display="/"),
+        Binding("x", "mark", "Mark"),
+        Binding("delete", "remove", "Remove", key_display="Del"),
+        Binding("c", "clear", "Clear"),
         Binding("escape", "clear_filter", "Clear", show=False),
         Binding("a", "add", "Add", priority=True),
         Binding("q", "quit", "Quit", priority=True),
@@ -1326,6 +1458,7 @@ class Groovetty(App):
         self.cover_style = cover_style
         self.online_covers = online_covers
         self.loading = False
+        self.marked: set[int] = set()
         self.tracks: list[Track] = []
         self.shown: list[int] = []
         self.order: list[int] = []
@@ -1348,7 +1481,9 @@ class Groovetty(App):
         with Horizontal(id="main"):
             with Vertical(id="left"):
                 with Vertical(id="library", classes="panel"):
-                    yield Input(placeholder="🔍  Search title, artist or album…  ( / )", id="filter")
+                    with Horizontal(id="library-bar"):
+                        yield Input(placeholder="🔍  Search title, artist or album…  ( / )", id="filter")
+                        yield Button("Clear", id="clear-btn")
                     yield DataTable(id="playlist", cursor_type="row", zebra_stripes=True)
             with Vertical(id="right"):
                 with Horizontal(id="nowplaying", classes="panel"):
@@ -1415,7 +1550,11 @@ class Groovetty(App):
                             files.append(Path(root) / n)
         self.call_from_thread(self._fit_columns)
         batch: list[Track] = []
+        from textual.worker import get_current_worker
+        worker = get_current_worker()
         for i, f in enumerate(files, 1):
+            if worker.is_cancelled:
+                return
             t = read_track(f)
             if t:
                 batch.append(t)
@@ -1447,10 +1586,13 @@ class Groovetty(App):
         self._update_library_title()
         self._set_info(info)
 
-    def _library_ready(self) -> None:
+    def _update_totals(self) -> None:
         total = sum(t.duration for t in self.tracks)
         h, m = divmod(int(total) // 60, 60)
         self._set_info(f"{len(self.tracks)} tracks  ·  {h} h {m:02d} min")
+
+    def _library_ready(self) -> None:
+        self._update_totals()
         self.query_one("#library").border_subtitle = ", ".join(str(s) for s in self.sources)[:60]
         if not self.tracks and not self.links:
             self.notify("No audio files found.", severity="warning")
@@ -1472,8 +1614,12 @@ class Groovetty(App):
     def _row_cells(self, i: int) -> tuple:
         t = self.tracks[i]
         playing = i == self.current
-        st = Text("❚❚" if playing and self.paused else "▶" if playing else "", style=f"bold {GREEN}")
-        style = f"bold {GREEN}" if playing else TEXT
+        marked = i in self.marked
+        if playing:
+            st = Text("❚❚" if self.paused else "▶", style=f"bold {GREEN}")
+        else:
+            st = Text("✓" if marked else "", style=f"bold {WARM}")
+        style = f"bold {GREEN}" if playing else (f"bold {WARM}" if marked else TEXT)
         return (
             st,
             Text(t.title, style=style, overflow="ellipsis", no_wrap=True),
@@ -1737,6 +1883,77 @@ class Groovetty(App):
             f.value = ""
         self.query_one(DataTable).focus()
 
+    # ── removing from the list (files on disk are never touched) ─────────────
+    def _cursor_track(self) -> int | None:
+        table = self.query_one(DataTable)
+        if not self.shown or table.cursor_row is None:
+            return None
+        return self.shown[min(table.cursor_row, len(self.shown) - 1)]
+
+    def action_mark(self) -> None:
+        i = self._cursor_track()
+        if i is None:
+            return
+        self.marked.symmetric_difference_update({i})
+        self._refresh_row(i)
+        table = self.query_one(DataTable)
+        table.move_cursor(row=min(table.cursor_row + 1, len(self.shown) - 1))
+
+    def action_remove(self) -> None:
+        targets = set(self.marked) or ({self._cursor_track()} - {None})
+        if targets:
+            self._remove_tracks(targets)
+
+    def action_clear(self) -> None:
+        if not self.tracks:
+            return
+        n = len(self.tracks)
+
+        def done(ok: bool | None) -> None:
+            if ok:
+                self.workers.cancel_group(self, "scan")
+                self._remove_tracks(set(range(len(self.tracks))), cleared=True)
+
+        self.push_screen(ConfirmDialog(
+            "Clear the list?",
+            f"This removes all {n} tracks from the list. Your files stay on the disk.",
+            yes="Clear"), done)
+
+    @on(Button.Pressed, "#clear-btn")
+    def _clear_button(self) -> None:
+        self.action_clear()
+
+    def _remove_tracks(self, idxs: set[int], cleared: bool = False) -> None:
+        playing = self.current
+        next_old = None
+        if playing in idxs:
+            k = self.order.index(playing) if playing in self.order else -1
+            after = self.order[k + 1:] + (self.order[:k] if self.repeat == "all" else [])
+            next_old = next((j for j in after if j not in idxs), None)
+            if next_old is None or self.paused:
+                self._stop()
+                next_old = None
+            else:
+                self.current = None
+        keep = [i for i in range(len(self.tracks)) if i not in idxs]
+        remap = {old: new for new, old in enumerate(keep)}
+        table = self.query_one(DataTable)
+        row = table.cursor_row or 0
+        self.tracks = [self.tracks[i] for i in keep]
+        self.order = [remap[i] for i in self.order if i in remap]
+        self.marked = set()
+        if self.current is not None:
+            self.current = remap.get(self.current)
+        self._fill_table(self.query_one("#filter", Input).value)
+        if self.shown:
+            table.move_cursor(row=min(row, len(self.shown) - 1))
+        if next_old is not None:
+            self.play(remap[next_old])
+        self._update_totals()
+        n = len(idxs)
+        self.notify("List cleared. Press a to add music." if cleared else
+                    f"Removed {n} track{'s' if n != 1 else ''} from the list.", timeout=3)
+
     # ── adding music ─────────────────────────────────────────────────────────
     def action_add(self) -> None:
         self.push_screen(AddDialog(), self._handle_add)
@@ -1767,11 +1984,18 @@ class Groovetty(App):
         if self.current is None and first < len(self.tracks):
             self.play(first)
 
-    def _added(self, n: int, what: str) -> None:
+    def _added(self, n: int, what: str, already: int = 0) -> None:
         self._library_ready()
-        self.notify(f"Added {n} track{'s' if n != 1 else ''} from {what}." if n
-                    else f"Nothing playable found in {what}.",
-                    severity="information" if n else "warning", timeout=3)
+        if n:
+            msg = f"Added {n} track{'s' if n != 1 else ''} from {what}."
+            if already:
+                msg += f" {already} {'was' if already == 1 else 'were'} already in the list."
+            self.notify(msg, timeout=3)
+        elif already:
+            self.notify(f"{what} is already in the list." if already == 1
+                        else f"All {already} tracks from {what} are already in the list.", timeout=3)
+        else:
+            self.notify(f"Nothing playable found in {what}.", severity="warning", timeout=3)
 
     @work(thread=True, group="add")
     def add_paths(self, paths: list[Path]) -> None:
@@ -1783,15 +2007,21 @@ class Groovetty(App):
                 for root, dirs, names in os.walk(src):
                     dirs[:] = sorted(d for d in dirs if not d.startswith("."))
                     files += [Path(root) / n for n in sorted(names) if Path(n).suffix.lower() in AUDIO_EXT]
-        have = {t.path for t in self.tracks if t.path}
-        files = [f for f in dict.fromkeys(files) if f not in have]
+        have = {t.path.resolve(): i for i, t in enumerate(self.tracks) if t.path}
+        files = list(dict.fromkeys(f.resolve() for f in files))
+        already = [have[f] for f in files if f in have]
+        files = [f for f in files if f not in have]
         first = len(self.tracks)
         tracks = [t for t in (read_track(f) for f in files) if t]
+        single = len(paths) == 1 and paths[0].is_file()
         if tracks:
             self.call_from_thread(self._add_tracks, tracks, f"Added {len(tracks)}")
-            self.call_from_thread(self._play_if_idle, first)
+            # one song picked by hand plays right away; folders join the queue
+            self.call_from_thread(self.play if single else self._play_if_idle, first)
+        elif already and (single or self.current is None):
+            self.call_from_thread(self.play, already[0])
         label = paths[0].name if len(paths) == 1 else f"{len(paths)} items"
-        self.call_from_thread(self._added, len(tracks), label)
+        self.call_from_thread(self._added, len(tracks), label, len(already))
 
     @work(thread=True, group="add")
     def add_link(self, url: str) -> None:
@@ -1860,7 +2090,7 @@ class MiniPlayer(Groovetty):
         Binding(b.key, b.action, MINI_LABELS.get(b.action, b.description),
                 show=b.show and b.action in MINI_LABELS,
                 key_display=MINI_KEYS.get(b.action, b.key_display), priority=b.priority)
-        for b in Groovetty.BINDINGS
+        for b in Groovetty.BINDINGS if b.action not in ("mark", "remove", "clear")
     ]
 
     def compose(self) -> ComposeResult:
@@ -1954,6 +2184,8 @@ def main() -> None:
     missing = [s for s in sources if not s.exists()]
     if missing:
         sys.exit("Not found: " + ", ".join(map(str, missing)))
+    global GRAPHICS_WIDGET
+    GRAPHICS_WIDGET = detect_graphics(force=os.environ.get("GROOVETTY_GRAPHICS") == "1")
     app_cls = MiniPlayer if args.mini else Groovetty
     app_cls(sources, links, args.cover, not args.no_online_covers).run()
 

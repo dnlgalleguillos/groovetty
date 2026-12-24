@@ -27,6 +27,15 @@ exec "$DIR/.venv/bin/python" "$DIR/groovetty.py" "\$@"
 SH
 chmod +x "$HOME/.local/bin/groovetty"
 
+# Kitty shows real cover photos; GNOME Terminal shows them drawn with blocks.
+term_cmd() {  # title, columns, rows
+  if command -v kitty >/dev/null; then
+    echo "kitty --title=\"$1\" -o remember_window_size=no -o initial_window_width=${2}c -o initial_window_height=${3}c"
+  else
+    echo "gnome-terminal --title=\"$1\" --geometry=${2}x${3} --"
+  fi
+}
+
 echo "→ Adding launchers to the GNOME applications menu…"
 mkdir -p "$HOME/.local/share/applications"
 cat > "$HOME/.local/share/applications/groovetty.desktop" <<DESK
@@ -34,7 +43,7 @@ cat > "$HOME/.local/share/applications/groovetty.desktop" <<DESK
 Type=Application
 Name=Groovetty
 Comment=Music player for the terminal
-Exec=gnome-terminal --title="Groovetty" --geometry=150x42 -- $HOME/.local/bin/groovetty
+Exec=$(term_cmd Groovetty 150 42) $HOME/.local/bin/groovetty
 Icon=audio-x-generic
 Terminal=false
 Categories=AudioVideo;Audio;Player;
@@ -45,7 +54,7 @@ cat > "$HOME/.local/share/applications/groovetty-mini.desktop" <<DESK
 Type=Application
 Name=Groovetty Mini
 Comment=Compact music player for the terminal
-Exec=gnome-terminal --title="Groovetty Mini" --geometry=90x20 -- $HOME/.local/bin/groovetty --mini
+Exec=$(term_cmd "Groovetty Mini" 90 20) $HOME/.local/bin/groovetty --mini
 Icon=audio-x-generic
 Terminal=false
 Categories=AudioVideo;Audio;Player;
@@ -57,5 +66,7 @@ echo "         or:  groovetty ~/path/to/folder song.mp3"
 echo "  Compact mode:  groovetty --mini [folder or files]"
 case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) echo "  (open a new terminal so ~/.local/bin is on your PATH)";; esac
 echo
+command -v wl-paste >/dev/null || echo "Tip: 'sudo apt install wl-clipboard' lets Ctrl+V paste links (Ctrl+Shift+V always works)."
+command -v kitty >/dev/null || echo "Tip: 'sudo apt install kitty' and run ./install.sh again to see real cover photos."
 echo "Optional: 'sudo apt install mpv-mpris' to control playback from the"
 echo "GNOME top bar and with your keyboard's media keys."

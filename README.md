@@ -37,6 +37,18 @@ spectrum, as it does for local files. It reads up to 100 tracks from a playlist 
 
 ![Playing a YouTube link](screenshots/mini-youtube.svg)
 
+## Real cover photos in Kitty
+
+In terminals that can show images, Groovetty shows the cover, the artist photo or the video
+thumbnail as a real picture. It works with [Kitty](https://sw.kovidgoyal.net/kitty/), and also
+with WezTerm, foot and Konsole. In other terminals, such as GNOME Terminal, the picture is drawn
+with block characters instead.
+
+```bash
+sudo apt install kitty
+./install.sh        # the GNOME menu launchers now open Groovetty in Kitty
+```
+
 ## Cover art when a track has none
 
 If a track has no cover art of its own (embedded, or a `cover.jpg` next to it), Groovetty
@@ -107,6 +119,9 @@ groovetty --mini                   # compact mode (or -m)
 | `r` | Repeat: off → all → one |
 | `a` | Add files, folders or links |
 | `/` | Search (`Esc` clears it) |
+| `x` | Mark the track under the cursor (full player) |
+| `Del` | Remove the marked tracks, or the one under the cursor, from the list |
+| `c` / **Clear** | Empty the whole list, after asking (files on disk are never deleted) |
 | `q` | Quit |
 
 ## Supported formats

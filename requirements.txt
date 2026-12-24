@@ -3,3 +3,4 @@ mutagen>=1.47
 pillow>=10
 numpy>=1.26
 yt-dlp[default,curl-cffi]>=2026.1
+textual-image>=0.14
