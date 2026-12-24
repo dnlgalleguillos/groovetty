@@ -100,6 +100,50 @@ def lerp_color(stops: list[tuple[int, int, int]], t: float) -> str:
     return f"#{r:02x}{g:02x}{bl:02x}"
 
 
+STATE_FILE = (Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+              / "groovetty" / "playlist.json")
+
+
+def load_saved_list() -> dict | None:
+    """The list from the last session: {"tracks": [Track…], "current": index or None}.
+
+    Files that no longer exist are left out. None when nothing was saved yet."""
+    try:
+        data = json.loads(STATE_FILE.read_text())
+    except (OSError, ValueError):
+        return None
+    names = {f.name for f in fields(Track)}
+    tracks, current = [], None
+    for k, d in enumerate(data.get("tracks", [])):
+        try:
+            d = {key: v for key, v in d.items() if key in names}
+            d["path"] = Path(d["path"]) if d.get("path") else None
+            t = Track(**d)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if t.path is not None and not t.path.is_file():
+            continue
+        if k == data.get("current"):
+            current = len(tracks)
+        tracks.append(t)
+    return {"tracks": tracks, "current": current}
+
+
+def save_list(tracks: list[Track], current: int | None) -> None:
+    items = []
+    for t in tracks:
+        d = {f.name: getattr(t, f.name) for f in fields(Track)}
+        d["path"] = str(t.path) if t.path else None
+        items.append(d)
+    try:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"version": 1, "current": current, "tracks": items}))
+        os.replace(tmp, STATE_FILE)
+    except OSError:
+        pass
+
+
 def default_music_dir() -> Path:
     try:
         out = subprocess.run(["xdg-user-dir", "MUSIC"], capture_output=True, text=True, timeout=2)
@@ -1451,9 +1495,15 @@ class Groovetty(App):
     ]
 
     def __init__(self, sources: list[Path], links: list[str] | None = None,
-                 cover_style: str = "equalizer", online_covers: bool = True):
+                 cover_style: str = "equalizer", online_covers: bool = True,
+                 saved: dict | None = None):
         super().__init__()
         self.sources = sources
+        self.saved = saved          # the list from the last session, used instead of a scan
+        self.scanning = False       # nothing is saved while the first scan is half done
+        self._save_timer = None
+        self._resume: int | None = None
+        self._last_played: Track | None = None   # remembered even after stop or restore
         self.links = list(links or [])
         self.cover_style = cover_style
         self.online_covers = online_covers
@@ -1504,9 +1554,45 @@ class Groovetty(App):
             return
         self.mpv.observe("time-pos", "pause", "volume", "mute", "duration",
                          "audio-params", "audio-bitrate")
-        self.scan_library()
+        if self.saved is not None:
+            self.call_after_refresh(self._restore_saved)
+        else:
+            self.scanning = True
+            self.scan_library()
         for link in self.links:
             self.add_link(link)
+
+    # ── remembering the list between sessions ────────────────────────────────
+    def _restore_saved(self) -> None:
+        tracks, cur = self.saved["tracks"], self.saved["current"]
+        self._fit_columns()
+        self._resume = cur
+        if cur is not None:
+            self._last_played = tracks[cur]
+        if tracks:
+            self._add_tracks(tracks, "")
+        self._resume = None
+        if cur is not None and self.current is None:
+            self._show_resume(cur)
+        self._library_ready()
+
+    def _show_resume(self, i: int) -> None:
+        """Full player: put the cursor on the track that was playing last time."""
+        if i in self.shown:
+            self.query_one(DataTable).move_cursor(row=self.shown.index(i))
+
+    def _schedule_save(self) -> None:
+        if self._save_timer is not None:
+            self._save_timer.stop()
+        self._save_timer = self.set_timer(1.0, self.save_now)
+
+    def save_now(self) -> None:
+        if self.scanning:
+            return
+        if self.current is not None:
+            self._last_played = self.tracks[self.current]
+        cur = next((k for k, t in enumerate(self.tracks) if t is self._last_played), None)
+        save_list(self.tracks, cur)
 
     def _setup_ui(self) -> None:
         self.query_one("#library").border_title = "Library"
@@ -1561,7 +1647,12 @@ class Groovetty(App):
             if len(batch) >= 20 or i == len(files):
                 self.call_from_thread(self._add_tracks, batch, f"Scanning… {i}/{len(files)}")
                 batch = []
-        self.call_from_thread(self._library_ready)
+        self.call_from_thread(self._scan_done)
+
+    def _scan_done(self) -> None:
+        self.scanning = False
+        self._schedule_save()
+        self._library_ready()
 
     def _set_info(self, info: str) -> None:
         bar = self.query_one(TopBar)
@@ -1585,6 +1676,7 @@ class Groovetty(App):
                 table.add_row(*self._row_cells(i), key=str(i))
         self._update_library_title()
         self._set_info(info)
+        self._schedule_save()
 
     def _update_totals(self) -> None:
         total = sum(t.duration for t in self.tracks)
@@ -1593,8 +1685,16 @@ class Groovetty(App):
 
     def _library_ready(self) -> None:
         self._update_totals()
-        self.query_one("#library").border_subtitle = ", ".join(str(s) for s in self.sources)[:60]
-        if not self.tracks and not self.links:
+        self.query_one("#library").border_subtitle = (
+            "saved list" if self.saved is not None else ", ".join(str(s) for s in self.sources)[:60])
+        self._nothing_found_note()
+
+    def _nothing_found_note(self) -> None:
+        if self.tracks or self.links:
+            return
+        if self.saved is not None:
+            self.notify("The list is empty. Press a to add music.", timeout=4)
+        else:
             self.notify("No audio files found.", severity="warning")
 
     def _update_library_title(self) -> None:
@@ -1669,6 +1769,7 @@ class Groovetty(App):
             return
         prev = self.current
         self.current = i
+        self._schedule_save()
         self.paused = False
         self.pos, self.pos_stamp = 0.0, time.monotonic()
         t = self.tracks[i]
@@ -1709,6 +1810,7 @@ class Groovetty(App):
         if token != self._play_token:
             return
         t.update_from(track_from_info(info))
+        self._schedule_save()
         headers = info.get("http_headers") or {}
         if headers.get("User-Agent"):
             self.mpv.set("user-agent", headers["User-Agent"])
@@ -1950,6 +2052,7 @@ class Groovetty(App):
         if next_old is not None:
             self.play(remap[next_old])
         self._update_totals()
+        self._schedule_save()
         n = len(idxs)
         self.notify("List cleared. Press a to add music." if cleared else
                     f"Removed {n} track{'s' if n != 1 else ''} from the list.", timeout=3)
@@ -2048,6 +2151,7 @@ class Groovetty(App):
         self.call_from_thread(self._added, n, site)
 
     def on_unmount(self) -> None:
+        self.save_now()
         if self.mpv:
             self.mpv.close()
 
@@ -2129,13 +2233,17 @@ class MiniPlayer(Groovetty):
         else:
             self.order.extend(new)
         if self.current is None and self.tracks and self.mpv:
-            self.play(self.order[0])
+            resume = self._resume if self._resume is not None and self._resume < len(self.tracks) else None
+            self.play(resume if resume is not None else self.order[0])
         self._set_info(self._track_counter())
+        self._schedule_save()
 
     def _library_ready(self) -> None:
         self._set_info(self._track_counter())
-        if not self.tracks and not self.links:
-            self.notify("No audio files found.", severity="warning")
+        self._nothing_found_note()
+
+    def _show_resume(self, i: int) -> None:
+        pass
 
     def play(self, i: int) -> None:
         super().play(i)
@@ -2179,15 +2287,17 @@ def main() -> None:
         sys.exit("mpv is required:  sudo apt install mpv")
     links = [a for a in args.items if is_link(a)]
     sources = [Path(a).expanduser().resolve() for a in args.items if not is_link(a)]
-    if not args.items:
-        sources = [default_music_dir()]
+    saved = None
+    if not args.items:  # no items: the list from last time, or the Music folder the first time
+        saved = load_saved_list()
+        sources = [] if saved is not None else [default_music_dir()]
     missing = [s for s in sources if not s.exists()]
     if missing:
         sys.exit("Not found: " + ", ".join(map(str, missing)))
     global GRAPHICS_WIDGET
     GRAPHICS_WIDGET = detect_graphics(force=os.environ.get("GROOVETTY_GRAPHICS") == "1")
     app_cls = MiniPlayer if args.mini else Groovetty
-    app_cls(sources, links, args.cover, not args.no_online_covers).run()
+    app_cls(sources, links, args.cover, not args.no_online_covers, saved).run()
 
 
 if __name__ == "__main__":

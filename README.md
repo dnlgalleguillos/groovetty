@@ -100,10 +100,15 @@ to `~/.local/bin`. It also adds two launchers to the GNOME menu: **Groovetty** a
 ## Usage
 
 ```bash
-groovetty                          # plays your Music folder
-groovetty ~/path/to/folder song.flac
+groovetty                          # your list from last time (your Music folder the first time)
+groovetty ~/path/to/folder song.flac   # starts a new list with these
 groovetty --mini                   # compact mode (or -m)
 ```
+
+Groovetty remembers your list between sessions: what you add, remove or clear stays that way,
+and the track you were listening to is picked again (Groovetty Mini plays it right away).
+The list is saved in `~/.local/state/groovetty/playlist.json`. Files you deleted or moved are
+left out. To start over from a folder, open it: `groovetty ~/Music`.
 
 ## Keys
 
