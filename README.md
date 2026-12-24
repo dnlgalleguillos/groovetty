@@ -39,6 +39,14 @@ spectrum, as it does for local files. It reads up to 100 tracks from a playlist 
 
 ## Cover art when a track has none
 
+If a track has no cover art of its own (embedded, or a `cover.jpg` next to it), Groovetty
+shows a **photo of the artist** from [Deezer](https://www.deezer.com)'s public search. It only
+uses the photo when the name Deezer finds matches the track's artist, and it saves the photos
+in `~/.cache/groovetty/artists` so each artist is looked up once. To look up the photos,
+Groovetty sends the artist's name to Deezer; turn this off with `--no-online-covers`.
+
+When there's no photo either, it draws one of these:
+
 ```bash
 groovetty --cover equalizer   # default
 groovetty --cover note
@@ -53,7 +61,7 @@ groovetty --cover vinyl
 ## Features
 
 - Library that loads in the background, with search by title, artist or album
-- Cover art from the file's embedded tags or a `cover.jpg`/`folder.jpg` file next to it, with a vinyl record as the fallback
+- Cover art from the file's embedded tags or a `cover.jpg`/`folder.jpg` file next to it, then a photo of the artist, then built-in artwork
 - Track details: title, artist, album, year, genre, format, bitrate, sample rate, bit depth and channels
 - Spectrum analyzer synced with playback
 - Click the progress bar to seek

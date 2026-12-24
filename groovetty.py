@@ -521,6 +521,74 @@ COVER_STYLES = {
 }
 
 
+# ──────────────────────────────────────────────────────────────────────────────
+# Artist photos (Deezer's public search, cached on disk)
+# ──────────────────────────────────────────────────────────────────────────────
+ARTIST_CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "groovetty" / "artists"
+UNKNOWN_ARTISTS = {"", "unknown", "unknown artist", "various artists", "various", "va", "artist"}
+
+
+def _norm_name(name: str) -> str:
+    import unicodedata
+    text = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
+    text = "".join(ch for ch in text if ch.isalnum() or ch == " ").strip()
+    if text.startswith("the "):
+        text = text[4:]
+    return text.replace(" ", "")
+
+
+def _artist_candidates(artist: str) -> list[str]:
+    """The full name first, then the main artist of "A feat. B", "A & B", "A, B"…"""
+    import re
+    names = [artist.strip()]
+    main = re.split(r"\s+(?:feat\.?|ft\.?|featuring|with|x|vs\.?)\s+|\s*[,;/&+]\s*", artist,
+                    maxsplit=1, flags=re.IGNORECASE)[0].strip()
+    if main and main not in names:
+        names.append(main)
+    return names
+
+
+def artist_photo(artist: str, timeout: float = 6) -> Image.Image | None:
+    """Photo of the artist from Deezer, only when the name found matches the track's artist."""
+    if _norm_name(artist) in {_norm_name(a) for a in UNKNOWN_ARTISTS}:
+        return None
+    from urllib.parse import quote
+    for name in _artist_candidates(artist):
+        key = _norm_name(name)
+        if not key:
+            continue
+        jpg, miss = ARTIST_CACHE / f"{key}.jpg", ARTIST_CACHE / f"{key}.none"
+        if jpg.exists():
+            try:
+                return Image.open(jpg).convert("RGB")
+            except Exception:
+                jpg.unlink(missing_ok=True)
+        if miss.exists() and time.time() - miss.stat().st_mtime < 30 * 86400:
+            continue
+        try:
+            req = urllib.request.Request(
+                f"https://api.deezer.com/search/artist?q={quote(name)}&limit=5",
+                headers={"User-Agent": "Groovetty"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                results = json.load(r).get("data") or []
+        except Exception:
+            return None  # offline: try again next time
+        match = next((a for a in results if _norm_name(a.get("name", "")) == key), None)
+        url = match and (match.get("picture_xl") or match.get("picture_big"))
+        # Deezer's generic silhouette has an empty image hash in its URL
+        img = fetch_image(url, timeout) if url and "/artist//" not in url else None
+        ARTIST_CACHE.mkdir(parents=True, exist_ok=True)
+        if img is None:
+            miss.touch()
+            continue
+        try:
+            img.save(jpg, "JPEG", quality=90)
+        except OSError:
+            pass
+        return img
+    return None
+
+
 def fetch_image(url: str, timeout: float = 10) -> Image.Image | None:
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -782,15 +850,17 @@ class TrackInfo(Static):
             self.update(msg)
             return
 
-        head = Text()
-        head.append(t.title + "\n", style=f"bold {TEXT}")
-        head.append(t.artist or "Unknown artist", style=f"{ACCENT2}")
-        head.append("\n")
-        alb = t.album or "Unknown album"
-        head.append(alb, style=f"italic {MUTED}")
+        from rich.console import Group
+
+        def line(text: str, style: str) -> Text:  # one line, cut with … when too long
+            return Text(text, style=style, no_wrap=True, overflow="ellipsis")
+
+        album = line(t.album or "Unknown album", f"italic {MUTED}")
         if t.year:
-            head.append(f"  ·  {t.year}", style=MUTED)
-        head.append("\n")
+            album.append(f"  ·  {t.year}", style=MUTED)
+        head = Group(line(t.title, f"bold {TEXT}"),
+                     line(t.artist or "Unknown artist", ACCENT2),
+                     album, Text(""))
 
         grid = Table.grid(padding=(0, 2))
         grid.add_column(style=MUTED, no_wrap=True, min_width=8)
@@ -1201,11 +1271,12 @@ class Groovetty(App):
     ]
 
     def __init__(self, sources: list[Path], links: list[str] | None = None,
-                 cover_style: str = "equalizer"):
+                 cover_style: str = "equalizer", online_covers: bool = True):
         super().__init__()
         self.sources = sources
         self.links = list(links or [])
         self.cover_style = cover_style
+        self.online_covers = online_covers
         self.loading = False
         self.tracks: list[Track] = []
         self.shown: list[int] = []
@@ -1469,6 +1540,8 @@ class Groovetty(App):
             pcm = decode_pcm(stream, t.duration, headers) if stream and t.duration else None
         else:
             img = read_cover(t.path)
+            if img is None and self.online_covers and t.artist:
+                img = artist_photo(t.artist)
             self.call_from_thread(self._apply_cover, img, token)
             pcm = decode_pcm(t.path, t.duration)
         self.call_from_thread(self._apply_pcm, pcm, token)
@@ -1819,6 +1892,8 @@ def main() -> None:
     parser.add_argument("items", nargs="*",
                         help="audio files, folders or YouTube/Bandcamp links (default: your Music folder)")
     parser.add_argument("-m", "--mini", action="store_true", help="compact mode: no library")
+    parser.add_argument("--no-online-covers", action="store_true",
+                        help="don't look up artist photos online (Deezer) for tracks without a cover")
     parser.add_argument("--cover", choices=list(COVER_STYLES), default="equalizer",
                         help="artwork shown when a track has no cover (default: equalizer)")
     args = parser.parse_args()
@@ -1832,7 +1907,7 @@ def main() -> None:
     if missing:
         sys.exit("Not found: " + ", ".join(map(str, missing)))
     app_cls = MiniPlayer if args.mini else Groovetty
-    app_cls(sources, links, args.cover).run()
+    app_cls(sources, links, args.cover, not args.no_online_covers).run()
 
 
 if __name__ == "__main__":
