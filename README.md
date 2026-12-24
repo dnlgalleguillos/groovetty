@@ -12,7 +12,7 @@ groovetty --mini
 ```
 
 There's no library in this mode, just the cover art, track details, the spectrum and the
-controls in a small window (about 90×18). It starts playing your folder as soon as it opens.
+controls in a small window (about 90×20). It starts playing your folder as soon as it opens.
 
 ![Groovetty Mini](screenshots/mini.svg)
 

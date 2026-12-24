@@ -35,7 +35,7 @@ from pathlib import Path
 
 import numpy as np
 from mutagen import File as MutagenFile
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 from rich.table import Table
 from rich.text import Text
 from textual import on, work
@@ -766,6 +766,53 @@ def image_to_text(img: Image.Image, cols: int, rows: int) -> Text:
     return text
 
 
+QUADRANTS = {1: "▘", 2: "▝", 4: "▖", 8: "▗", 3: "▀", 5: "▌", 6: "▞", 15: "█"}
+_QUAD_BITS = np.array([1, 2, 4, 8])
+
+
+def photo_to_text(img: Image.Image, cols: int, rows: int) -> Text:
+    """Draws a photo with quadrant blocks (2×2 sub-pixels per cell, the best two colors each).
+
+    This doubles the horizontal detail of plain ▀ half blocks. The photo also gets a light
+    boost in color, contrast and sharpness so faces and shapes survive the tiny size.
+    """
+    w, h = img.size
+    s = min(w, h)
+    img = img.crop(((w - s) // 2, (h - s) // 2, (w - s) // 2 + s, (h - s) // 2 + s))
+    img = ImageEnhance.Contrast(ImageEnhance.Color(img).enhance(1.12)).enhance(1.06)
+    img = img.resize((cols * 2, rows * 2), Image.LANCZOS)
+    img = img.filter(ImageFilter.UnsharpMask(radius=0.8, percent=70, threshold=2))
+    a = (np.asarray(img, dtype=np.float32)
+         .reshape(rows, 2, cols, 2, 3).transpose(0, 2, 1, 3, 4).reshape(rows, cols, 4, 3))
+    # every way to split the 4 sub-pixels in two groups, plus "one flat color"
+    masks = [15, 1, 2, 4, 8, 3, 5, 6]
+    errs, fgs, bgs = [], [], []
+    for m in masks:
+        sel = (_QUAD_BITS & m) > 0
+        fg = a[:, :, sel].mean(axis=2)
+        err = ((a[:, :, sel] - fg[:, :, None]) ** 2).sum(axis=(2, 3))
+        if sel.all():
+            bg = fg
+        else:
+            bg = a[:, :, ~sel].mean(axis=2)
+            err = err + ((a[:, :, ~sel] - bg[:, :, None]) ** 2).sum(axis=(2, 3))
+        errs.append(err)
+        fgs.append(fg)
+        bgs.append(bg)
+    best = np.argmin(np.stack(errs), axis=0)
+    fgs, bgs = np.stack(fgs).astype(int), np.stack(bgs).astype(int)
+    text = Text()
+    for r in range(rows):
+        for c in range(cols):
+            k = best[r, c]
+            f, b = fgs[k, r, c], bgs[k, r, c]
+            text.append(QUADRANTS[masks[k]],
+                        style=f"#{f[0]:02x}{f[1]:02x}{f[2]:02x} on #{b[0]:02x}{b[1]:02x}{b[2]:02x}")
+        if r < rows - 1:
+            text.append("\n")
+    return text
+
+
 def decode_pcm(src: Path | str, duration: float,
                headers: dict | None = None) -> tuple[np.ndarray, int] | None:
     """Decodes the audio (a file or a stream URL) to mono PCM for the spectrum analyzer."""
@@ -822,10 +869,11 @@ class Cover(Static):
 
     def show_placeholder(self) -> None:
         style = getattr(self.app, "cover_style", "equalizer")
-        self.show_image(COVER_STYLES.get(style, cover_equalizer)(self.COLS))
+        art = COVER_STYLES.get(style, cover_equalizer)(self.COLS)
+        self.update(image_to_text(art, self.COLS, self.ROWS))  # pixel art: exact half blocks
 
     def show_image(self, img: Image.Image) -> None:
-        self.update(image_to_text(img, self.COLS, self.ROWS))
+        self.update(photo_to_text(img, self.COLS, self.ROWS))  # photos and covers: quadrants
 
 
 class TrackInfo(Static):
@@ -1791,10 +1839,10 @@ class MiniPlayer(Groovetty):
         border-subtitle-color: {MUTED};
         background: {PANEL};
     }}
-    #nowplaying {{ height: 12; padding: 1 2; margin: 1 1 0 1; }}
-    #cover {{ width: 16; height: 8; }}
+    #nowplaying {{ height: 14; padding: 1 2; margin: 1 1 0 1; }}
+    #cover {{ width: 20; height: 10; }}
     #info {{ width: 1fr; padding: 0 0 0 3; }}
-    #spectrum {{ width: 24; height: 8; }}
+    #spectrum {{ width: 24; height: 10; }}
     #controls {{ height: 1; margin: 1 2; }}
     #transport {{ height: 1; width: 1fr; }}
     #add-btn {{
@@ -1817,7 +1865,7 @@ class MiniPlayer(Groovetty):
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="nowplaying", classes="panel"):
-            yield Cover(16, 8, id="cover")
+            yield Cover(20, 10, id="cover")
             yield TrackInfo(compact=True, id="info")
             yield Spectrum(bar_w=1, id="spectrum")
         with Horizontal(id="controls"):

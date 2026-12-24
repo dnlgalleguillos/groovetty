@@ -45,7 +45,7 @@ cat > "$HOME/.local/share/applications/groovetty-mini.desktop" <<DESK
 Type=Application
 Name=Groovetty Mini
 Comment=Compact music player for the terminal
-Exec=gnome-terminal --title="Groovetty Mini" --geometry=90x18 -- $HOME/.local/bin/groovetty --mini
+Exec=gnome-terminal --title="Groovetty Mini" --geometry=90x20 -- $HOME/.local/bin/groovetty --mini
 Icon=audio-x-generic
 Terminal=false
 Categories=AudioVideo;Audio;Player;
